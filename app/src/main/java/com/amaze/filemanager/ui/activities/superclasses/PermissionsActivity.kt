@@ -39,6 +39,7 @@ import com.afollestad.materialdialogs.MaterialDialog
 import com.amaze.filemanager.R
 import com.amaze.filemanager.application.AppConfig
 import com.amaze.filemanager.ui.dialogs.GeneralDialogCreation
+import com.amaze.filemanager.ui.dialogs.OpenFolderInTerminalFragment.Companion.TERMINAL_PERMISSIONS
 import com.amaze.filemanager.utils.Utils
 import com.google.android.material.snackbar.BaseTransientBottomBar
 import com.google.android.material.snackbar.Snackbar
@@ -265,8 +266,9 @@ open class PermissionsActivity :
         isInitialStart: Boolean,
     ) {
         permissionCallbacks[code] = onPermissionGranted
-
-        if (ActivityCompat.shouldShowRequestPermissionRationale(this, permission)) {
+        if (TERMINAL_PERMISSIONS.contains(permission) ||
+            ActivityCompat.shouldShowRequestPermissionRationale(this, permission)
+        ) {
             rationale
                 .getActionButton(DialogAction.POSITIVE)
                 .setOnClickListener { v: View? ->
