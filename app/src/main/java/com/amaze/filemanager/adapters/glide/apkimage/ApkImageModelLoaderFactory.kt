@@ -18,31 +18,20 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package com.amaze.filemanager.adapters.glide.apkimage;
+package com.amaze.filemanager.adapters.glide.apkimage
 
-import com.bumptech.glide.load.model.ModelLoader;
-import com.bumptech.glide.load.model.ModelLoaderFactory;
-import com.bumptech.glide.load.model.MultiModelLoaderFactory;
-
-import android.content.Context;
-import android.graphics.drawable.Drawable;
+import android.content.Context
+import android.graphics.drawable.Drawable
+import com.bumptech.glide.load.model.ModelLoader
+import com.bumptech.glide.load.model.ModelLoaderFactory
+import com.bumptech.glide.load.model.MultiModelLoaderFactory
 
 /**
  * @author Emmanuel Messulam <emmanuelbendavid@gmail.com> on 10/12/2017, at 16:21.
  */
-public class ApkImageModelLoaderFactory implements ModelLoaderFactory<String, Drawable> {
+class ApkImageModelLoaderFactory(private val context: Context) :
+    ModelLoaderFactory<String, Drawable> {
+    override fun build(multiFactory: MultiModelLoaderFactory): ModelLoader<String, Drawable> = ApkImageModelLoader(context)
 
-  private Context context;
-
-  public ApkImageModelLoaderFactory(Context context) {
-    this.context = context;
-  }
-
-  @Override
-  public ModelLoader<String, Drawable> build(MultiModelLoaderFactory multiFactory) {
-    return new ApkImageModelLoader(context);
-  }
-
-  @Override
-  public void teardown() {}
+    override fun teardown() = Unit
 }

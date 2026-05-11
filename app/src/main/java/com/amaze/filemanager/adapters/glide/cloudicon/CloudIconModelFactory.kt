@@ -18,25 +18,17 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package com.amaze.filemanager;
+package com.amaze.filemanager.adapters.glide.cloudicon
 
-import com.amaze.filemanager.adapters.glide.apkimage.ApkImageModelLoaderFactory;
-import com.amaze.filemanager.adapters.glide.cloudicon.CloudIconModelFactory;
-import com.bumptech.glide.Glide;
-import com.bumptech.glide.Registry;
-import com.bumptech.glide.annotation.GlideModule;
-import com.bumptech.glide.module.AppGlideModule;
+import android.content.Context
+import android.graphics.Bitmap
+import com.bumptech.glide.load.model.ModelLoader
+import com.bumptech.glide.load.model.ModelLoaderFactory
+import com.bumptech.glide.load.model.MultiModelLoaderFactory
 
-import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.drawable.Drawable;
+/** Created by Vishal Nehra on 3/27/2018.  */
+class CloudIconModelFactory(private val context: Context) : ModelLoaderFactory<String, Bitmap> {
+    override fun build(multiFactory: MultiModelLoaderFactory): ModelLoader<String, Bitmap> = CloudIconModelLoader(context)
 
-/** Ensures that Glide's generated API is created for the Gallery sample. */
-@GlideModule
-public class AmazeFileManagerModule extends AppGlideModule {
-  @Override
-  public void registerComponents(Context context, Glide glide, Registry registry) {
-    registry.prepend(String.class, Drawable.class, new ApkImageModelLoaderFactory(context));
-    registry.prepend(String.class, Bitmap.class, new CloudIconModelFactory(context));
-  }
+    override fun teardown() = Unit
 }

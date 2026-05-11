@@ -18,29 +18,30 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-package com.amaze.filemanager.adapters.glide.cloudicon;
+package com.amaze.filemanager
 
-import com.bumptech.glide.load.model.ModelLoader;
-import com.bumptech.glide.load.model.ModelLoaderFactory;
-import com.bumptech.glide.load.model.MultiModelLoaderFactory;
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.drawable.Drawable
+import com.amaze.filemanager.adapters.glide.apkimage.ApkImageModelLoaderFactory
+import com.amaze.filemanager.adapters.glide.cloudicon.CloudIconModelFactory
+import com.bumptech.glide.Glide
+import com.bumptech.glide.Registry
+import com.bumptech.glide.annotation.GlideModule
+import com.bumptech.glide.module.AppGlideModule
 
-import android.content.Context;
-import android.graphics.Bitmap;
-
-/** Created by Vishal Nehra on 3/27/2018. */
-public class CloudIconModelFactory implements ModelLoaderFactory<String, Bitmap> {
-
-  private Context context;
-
-  public CloudIconModelFactory(Context context) {
-    this.context = context;
-  }
-
-  @Override
-  public ModelLoader<String, Bitmap> build(MultiModelLoaderFactory multiFactory) {
-    return new CloudIconModelLoader(context);
-  }
-
-  @Override
-  public void teardown() {}
+@GlideModule
+class AmazeFileManagerModule : AppGlideModule() {
+    override fun registerComponents(
+        context: Context,
+        glide: Glide,
+        registry: Registry,
+    ) {
+        registry.prepend(
+            String::class.java,
+            Drawable::class.java,
+            ApkImageModelLoaderFactory(context),
+        )
+        registry.prepend(String::class.java, Bitmap::class.java, CloudIconModelFactory(context))
+    }
 }
