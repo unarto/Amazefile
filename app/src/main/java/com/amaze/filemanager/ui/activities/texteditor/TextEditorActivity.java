@@ -53,17 +53,21 @@ import android.content.Context;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.Editable;
+import android.text.Layout;
 import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.style.BackgroundColorSpan;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.animation.Animation;
 import android.view.animation.AnimationUtils;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebView;
 import android.widget.ScrollView;
 import android.widget.Toast;
 
@@ -84,12 +88,14 @@ public class TextEditorActivity extends ThemedActivity
   private Typeface inputTypefaceMono;
   private androidx.appcompat.widget.Toolbar toolbar;
   ScrollView scrollView;
+  private WebView markdownWebView;
 
   private SearchTextTask searchTextTask;
   private static final String KEY_MODIFIED_TEXT = "modified";
   private static final String KEY_INDEX = "index";
   private static final String KEY_ORIGINAL_TEXT = "original";
   private static final String KEY_MONOFONT = "monofont";
+  private static final String KEY_MARKDOWN_PREVIEW = "markdown_preview";
 
   private ConstraintLayout searchViewLayout;
   public AppCompatImageButton upButton;
@@ -98,6 +104,25 @@ public class TextEditorActivity extends ThemedActivity
   private Snackbar loadingSnackbar;
 
   private TextEditorActivityViewModel viewModel;
+
+  /** Scroll listener reference for windowed mode (so it can be removed if needed). */
+  private ViewTreeObserver.OnScrollChangedListener windowedScrollListener;
+
+  /** Pre-draw listener used to position a freshly loaded window before it is first drawn. */
+  private ViewTreeObserver.OnPreDrawListener pendingWindowApplyPreDrawListener;
+
+  /** True while replacing window content and restoring scroll programmatically. */
+  private boolean isApplyingWindowContent;
+
+  /** Suppress edge-triggered loads briefly after programmatic scroll changes. */
+  private long suppressWindowLoadsUntilMs;
+
+  /**
+   * Duration (ms) to suppress edge-triggered window loads after a programmatic scroll change. Must
+   * be long enough to cover the layout pass after setText() + the scroll restoration; 400ms is a
+   * safe margin on most devices.
+   */
+  private static final long WINDOW_LOAD_SUPPRESSION_MS = 400L;
 
   @Override
   public void onCreate(Bundle savedInstanceState) {
@@ -129,6 +154,8 @@ public class TextEditorActivity extends ThemedActivity
     }
     mainTextView = findViewById(R.id.textEditorMainEditText);
     scrollView = findViewById(R.id.textEditorScrollView);
+    markdownWebView = findViewById(R.id.textEditorMarkdownWebView);
+    markdownWebView.getSettings().setJavaScriptEnabled(false);
 
     final Uri uri = getIntent().getData();
     if (uri != null) {
@@ -173,10 +200,23 @@ public class TextEditorActivity extends ThemedActivity
       if (savedInstanceState.getBoolean(KEY_MONOFONT)) {
         mainTextView.setTypeface(inputTypefaceMono);
       }
+      // Restore markdown preview state
+      if (savedInstanceState.getBoolean(KEY_MARKDOWN_PREVIEW, false)) {
+        viewModel.setMarkdownPreviewEnabled(true);
+        toggleMarkdownPreview(true);
+      }
+      // Restore windowed mode state after rotation
+      if (viewModel.isWindowed()) {
+        setReadOnly();
+        initWindowedScrollListener();
+      }
     } else {
       load(this);
     }
     initStatusBarResources(findViewById(R.id.textEditorRootView));
+
+    // Observe windowed-mode LiveData for new window content
+    observeWindowContent();
   }
 
   @Override
@@ -190,11 +230,18 @@ public class TextEditorActivity extends ThemedActivity
     outState.putInt(KEY_INDEX, mainTextView.getScrollY());
     outState.putString(KEY_ORIGINAL_TEXT, viewModel.getOriginal());
     outState.putBoolean(KEY_MONOFONT, inputTypefaceMono.equals(mainTextView.getTypeface()));
+    outState.putBoolean(KEY_MARKDOWN_PREVIEW, viewModel.getMarkdownPreviewEnabled());
   }
 
   private void checkUnsavedChanges() {
     final TextEditorActivityViewModel viewModel =
         new ViewModelProvider(this).get(TextEditorActivityViewModel.class);
+
+    // In windowed mode, the file is read-only — no unsaved changes possible
+    if (viewModel.isWindowed()) {
+      finish();
+      return;
+    }
 
     if (viewModel.getOriginal() != null
         && mainTextView.isShown()
@@ -282,7 +329,19 @@ public class TextEditorActivity extends ThemedActivity
     final TextEditorActivityViewModel viewModel =
         new ViewModelProvider(this).get(TextEditorActivityViewModel.class);
 
-    menu.findItem(R.id.save).setVisible(viewModel.getModified());
+    boolean windowed = viewModel.isWindowed();
+
+    // Hide save in windowed mode; otherwise show based on modification state
+    menu.findItem(R.id.save).setVisible(!windowed && viewModel.getModified());
+
+    // Hide search in windowed mode (search only works on in-memory text)
+    menu.findItem(R.id.find).setVisible(!windowed);
+
+    // Show markdown preview item only for .md/.markdown files
+    MenuItem markdownItem = menu.findItem(R.id.markdown_preview);
+    markdownItem.setVisible(isMarkdownFile());
+    markdownItem.setChecked(viewModel.getMarkdownPreviewEnabled());
+
     menu.findItem(R.id.monofont).setChecked(inputTypefaceMono.equals(mainTextView.getTypeface()));
     return super.onPrepareOptionsMenu(menu);
   }
@@ -336,6 +395,11 @@ public class TextEditorActivity extends ThemedActivity
     } else if (item.getItemId() == R.id.monofont) {
       item.setChecked(!item.isChecked());
       mainTextView.setTypeface(item.isChecked() ? inputTypefaceMono : inputTypefaceDefault);
+    } else if (item.getItemId() == R.id.markdown_preview) {
+      boolean newState = !item.isChecked();
+      item.setChecked(newState);
+      viewModel.setMarkdownPreviewEnabled(newState);
+      toggleMarkdownPreview(newState);
     } else {
       return false;
     }
@@ -344,6 +408,7 @@ public class TextEditorActivity extends ThemedActivity
 
   @Override
   public void onDestroy() {
+    clearPendingWindowApplyPreDrawListener();
     super.onDestroy();
     final TextEditorActivityViewModel viewModel =
         new ViewModelProvider(this).get(TextEditorActivityViewModel.class);
@@ -378,6 +443,10 @@ public class TextEditorActivity extends ThemedActivity
         && charSequence.hashCode() == mainTextView.getText().hashCode()) {
       final TextEditorActivityViewModel viewModel =
           new ViewModelProvider(this).get(TextEditorActivityViewModel.class);
+
+      // Skip modification tracking in windowed mode (text changes are window loads, not edits)
+      if (viewModel.isWindowed()) return;
+
       final Timer oldTimer = viewModel.getTimer();
       viewModel.setTimer(null);
 
@@ -613,5 +682,247 @@ public class TextEditorActivity extends ThemedActivity
         mainTextView.getText().removeSpan(colorSpan);
       }
     }
+  }
+
+  // ── Sliding Window Helpers ──────────────────────────────────────────
+
+  /**
+   * Observe the ViewModel's windowContent LiveData. When a new window is loaded, replace the
+   * EditText content and adjust the scroll position for visual continuity.
+   */
+  private void observeWindowContent() {
+    viewModel
+        .getWindowContent()
+        .observe(
+            this,
+            result -> {
+              if (result == null) return;
+
+              // Capture the currently visible text as an anchor before replacing content
+              String anchorText = null;
+              int oldScrollY = scrollView.getScrollY();
+              int viewportHeight = scrollView.getHeight();
+
+              Layout oldLayout = mainTextView.getLayout();
+              if (oldLayout != null && mainTextView.getText() != null) {
+                // Find the line at the middle of the viewport
+                int anchorY = oldScrollY + viewportHeight / 2;
+                int anchorLine = oldLayout.getLineForVertical(anchorY);
+
+                if (anchorLine >= 0 && anchorLine < oldLayout.getLineCount()) {
+                  int lineStart = oldLayout.getLineStart(anchorLine);
+                  int lineEnd = oldLayout.getLineEnd(anchorLine);
+                  if (lineStart < lineEnd && lineEnd <= mainTextView.getText().length()) {
+                    // Get a distinctive snippet (up to 80 chars) from this line
+                    int snippetEnd = Math.min(lineEnd, lineStart + 80);
+                    anchorText =
+                        mainTextView.getText().subSequence(lineStart, snippetEnd).toString();
+                  }
+                }
+              }
+
+              // Replace text (TextWatcher will fire but windowed-mode guard skips modification
+              // tracking)
+              final String savedAnchorText = anchorText;
+              final TextEditorActivityViewModel.Direction lastDirection =
+                  viewModel.getLastLoadDirection();
+              isApplyingWindowContent = true;
+              suppressWindowLoadsUntilMs = SystemClock.uptimeMillis() + WINDOW_LOAD_SUPPRESSION_MS;
+              clearPendingWindowApplyPreDrawListener();
+              mainTextView.setText(result.getText());
+
+              pendingWindowApplyPreDrawListener =
+                  () -> {
+                    Layout newLayout = mainTextView.getLayout();
+                    if (newLayout == null) {
+                      return true; // layout not ready yet, let the draw pass proceed
+                    }
+
+                    int targetY =
+                        resolveWindowedTargetScrollY(
+                            newLayout, savedAnchorText, viewportHeight, lastDirection);
+
+                    suppressWindowLoadsUntilMs =
+                        SystemClock.uptimeMillis() + WINDOW_LOAD_SUPPRESSION_MS;
+                    scrollView.scrollTo(0, targetY);
+                    clearPendingWindowApplyPreDrawListener();
+                    scrollView.post(() -> isApplyingWindowContent = false);
+                    invalidateOptionsMenu();
+                    return true; // proceed with this draw pass using the corrected scroll
+                  };
+
+              ViewTreeObserver observer = scrollView.getViewTreeObserver();
+              if (observer.isAlive()) {
+                observer.addOnPreDrawListener(pendingWindowApplyPreDrawListener);
+              } else {
+                isApplyingWindowContent = false;
+              }
+            });
+  }
+
+  private void clearPendingWindowApplyPreDrawListener() {
+    if (pendingWindowApplyPreDrawListener == null) return;
+
+    ViewTreeObserver observer = scrollView.getViewTreeObserver();
+    if (observer.isAlive()) {
+      observer.removeOnPreDrawListener(pendingWindowApplyPreDrawListener);
+    }
+    pendingWindowApplyPreDrawListener = null;
+  }
+
+  private int resolveWindowedTargetScrollY(
+      Layout newLayout,
+      String savedAnchorText,
+      int viewportHeight,
+      TextEditorActivityViewModel.Direction lastDirection) {
+    if (savedAnchorText != null && mainTextView.getText() != null) {
+      String newText = mainTextView.getText().toString();
+      int anchorIndex = findAnchorNearExpectedPosition(newText, savedAnchorText, lastDirection);
+
+      if (anchorIndex >= 0) {
+        int anchorLine = newLayout.getLineForOffset(anchorIndex);
+        int anchorLineTop = newLayout.getLineTop(anchorLine);
+        return Math.max(0, anchorLineTop - viewportHeight / 2);
+      }
+    }
+
+    return inferScrollPositionFallback(newLayout, viewportHeight, lastDirection);
+  }
+
+  /**
+   * Find the anchor text in the new content, preferring the occurrence closest to where it is
+   * expected given the load direction and 60% overlap.
+   *
+   * <p>For a FORWARD load the old viewport-center content should end up in roughly the first 30–40%
+   * of the new window (because 60% overlaps). For a BACKWARD load it should be in the last 30–40%.
+   * We estimate an expected char offset and pick the occurrence nearest to it.
+   *
+   * <p>This avoids the problem with naive {@code indexOf}/{@code lastIndexOf} picking a wrong
+   * duplicate occurrence in files with many repeated lines (e.g. log files).
+   */
+  private static int findAnchorNearExpectedPosition(
+      String newText, String anchor, TextEditorActivityViewModel.Direction direction) {
+    if (newText.isEmpty() || anchor.isEmpty()) return -1;
+
+    // Estimate where in the new text the anchor should be
+    int expectedPos;
+    if (direction == TextEditorActivityViewModel.Direction.FORWARD) {
+      // After a 40% forward shift with 60% overlap, the old viewport center
+      // (≈50% of old window) maps to ≈ (50%-40%) / (100%) ≈ first 10-30% of new window
+      expectedPos = (int) (newText.length() * 0.20);
+    } else {
+      // After a 40% backward shift, the old viewport center maps to ≈ last 70-80%
+      expectedPos = (int) (newText.length() * 0.80);
+    }
+
+    int bestIndex = -1;
+    int bestDistance = Integer.MAX_VALUE;
+    int searchFrom = 0;
+
+    while (searchFrom <= newText.length() - anchor.length()) {
+      int idx = newText.indexOf(anchor, searchFrom);
+      if (idx < 0) break;
+
+      int distance = Math.abs(idx - expectedPos);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = idx;
+      }
+      searchFrom = idx + 1;
+    }
+
+    return bestIndex;
+  }
+
+  /**
+   * Fallback method when anchor text is not found. Keep the viewport in the middle band so edge
+   * thresholds do not immediately trigger another opposite-direction window load.
+   */
+  private int inferScrollPositionFallback(
+      Layout newLayout, int viewportHeight, TextEditorActivityViewModel.Direction direction) {
+    int targetLine = newLayout.getLineCount() / 2;
+    if (direction == TextEditorActivityViewModel.Direction.BACKWARD) {
+      targetLine = (newLayout.getLineCount() * 55) / 100;
+    } else if (direction == TextEditorActivityViewModel.Direction.FORWARD) {
+      targetLine = (newLayout.getLineCount() * 45) / 100;
+    }
+    return Math.max(0, newLayout.getLineTop(targetLine) - viewportHeight / 2);
+  }
+
+  /**
+   * Called by ReadTextFileTask after initializing windowed mode. Sets up a scroll listener that
+   * triggers window loads when the user scrolls near the top or bottom edge.
+   */
+  public void initWindowedScrollListener() {
+    if (windowedScrollListener != null) return; // already initialized
+
+    windowedScrollListener =
+        () -> {
+          if (!viewModel.isWindowed()) return;
+          if (isApplyingWindowContent) return;
+          if (SystemClock.uptimeMillis() < suppressWindowLoadsUntilMs) return;
+
+          int scrollY = scrollView.getScrollY();
+          int viewportHeight = scrollView.getHeight();
+          int contentHeight = mainTextView.getHeight();
+
+          if (contentHeight <= 0 || viewportHeight <= 0) return;
+
+          // Threshold: 20% of viewport
+          int threshold = viewportHeight / 5;
+
+          int distanceFromBottom = contentHeight - scrollY - viewportHeight;
+          int distanceFromTop = scrollY;
+
+          if (distanceFromBottom < threshold) {
+            viewModel.loadWindow(TextEditorActivityViewModel.Direction.FORWARD);
+          } else if (distanceFromTop < threshold) {
+            viewModel.loadWindow(TextEditorActivityViewModel.Direction.BACKWARD);
+          }
+        };
+
+    scrollView.getViewTreeObserver().addOnScrollChangedListener(windowedScrollListener);
+  }
+
+  // ── Markdown Preview Helpers ────────────────────────────────────────
+
+  /** Returns true if the currently opened file has a Markdown extension (.md or .markdown). */
+  private boolean isMarkdownFile() {
+    EditableFileAbstraction file = viewModel.getFile();
+    if (file == null) return false;
+    return MarkdownHtmlGenerator.isMarkdownFile(file.name);
+  }
+
+  /**
+   * Toggle between Markdown preview (WebView) and the normal EditText editor.
+   *
+   * @param enabled true to show the WebView with rendered Markdown; false to show EditText
+   */
+  private void toggleMarkdownPreview(boolean enabled) {
+    if (enabled) {
+      renderMarkdownToWebView();
+      scrollView.setVisibility(View.GONE);
+      markdownWebView.setVisibility(View.VISIBLE);
+    } else {
+      markdownWebView.setVisibility(View.GONE);
+      scrollView.setVisibility(View.VISIBLE);
+    }
+    invalidateOptionsMenu();
+  }
+
+  /**
+   * Parse the current EditText content as Markdown using commonmark, render to HTML, and load it
+   * into the WebView.
+   */
+  private void renderMarkdownToWebView() {
+    String markdownSource = "";
+    if (mainTextView.getText() != null) {
+      markdownSource = mainTextView.getText().toString();
+    }
+
+    String bodyHtml = MarkdownHtmlGenerator.renderToHtml(markdownSource);
+    boolean isDark = getAppTheme().equals(AppTheme.DARK) || getAppTheme().equals(AppTheme.BLACK);
+    String fullHtml = MarkdownHtmlGenerator.wrapWithBaseHtml(bodyHtml, isDark);
+    markdownWebView.loadDataWithBaseURL(null, fullHtml, "text/html", "UTF-8", null);
   }
 }
